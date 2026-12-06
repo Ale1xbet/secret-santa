@@ -36,9 +36,10 @@ class Telegram:
             raise TelegramError(f"{method} failed")
         return result["result"]
 
-    def send(self, chat_id, text):
+    def send(self, chat_id, text, *, keyboard=None):
+        markup = {"reply_markup": {"keyboard": keyboard, "resize_keyboard": True}} if keyboard else {}
         self.call("sendMessage", chat_id=chat_id, text=text,
-                  link_preview_options={"is_disabled": True})
+                  link_preview_options={"is_disabled": True}, **markup)
 
     def updates(self, offset):
         payload = {"timeout": 25, "allowed_updates": ["message"]}

@@ -31,6 +31,13 @@ CREATE TABLE IF NOT EXISTS assignments (
     FOREIGN KEY (code, giver) REFERENCES members(code, id),
     FOREIGN KEY (code, recipient) REFERENCES members(code, id)
 );
+CREATE TABLE IF NOT EXISTS profiles (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dialogs (
+    id INTEGER PRIMARY KEY, step TEXT NOT NULL,
+    code TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT ''
+);
 """
 HELP = """Тайный Санта
 /new Название | бюджет — создать игру и вступить
@@ -41,6 +48,22 @@ HELP = """Тайный Санта
 /gift КОД — открыть своё назначение в личке
 /resend КОД — повторить недоставленные сообщения, только для организатора"""
 LOG = logging.getLogger("secret_santa")
+CREATE = "Создать игру"
+JOIN = "Вступить"
+GAMES = "Мои игры"
+NAME = "Изменить имя"
+WISH = "Пожелание"
+EXCLUSIONS = "Что не дарить"
+INVITE = "Пригласить друзей"
+DRAW = "Провести жеребьёвку"
+CONFIRM = "Да, провести"
+GIFT = "Кому дарю?"
+RESEND = "Повторить рассылку"
+MENU = "Главное меню"
+BACK = "Назад"
+CLEAR = "Очистить"
+MAIN_KEYS = [[CREATE, JOIN], [GAMES, NAME]]
+CODE_PATTERN = r"[0-9A-F]{8}"
 
 
 class GameError(Exception):
@@ -61,6 +84,10 @@ def transaction(db):
 def initialize(db):
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
+    with transaction(db):
+        columns = {column[1] for column in db.execute("PRAGMA table_info(members)")}
+        if "exclusions" not in columns:
+            db.execute("ALTER TABLE members ADD COLUMN exclusions TEXT NOT NULL DEFAULT ''")
 
 
 def game(db, code):
@@ -97,13 +124,14 @@ def join(db, code, person, name):
         add_member(db, code, person, name)
 
 
-def wish(db, code, person, text):
+def wish(db, code, person, text, *, exclusions=False):
     with transaction(db):
         _, _, _, drawn = game(db, code)
         if drawn:
             raise GameError("Пожелания закрыты после жеребьёвки.")
-        changed = db.execute("UPDATE members SET wish = ? WHERE code = ? AND id = ?",
-                             (text, code, person)).rowcount
+        query = ("UPDATE members SET exclusions = ? WHERE code = ? AND id = ?" if exclusions
+                 else "UPDATE members SET wish = ? WHERE code = ? AND id = ?")
+        changed = db.execute(query, (text, code, person)).rowcount
         if not changed:
             raise GameError("Сначала вступи в игру через /join.")
 
@@ -126,17 +154,19 @@ def draw(db, code, person):
 
 
 def gift(db, code, giver):
-    row = db.execute("""SELECT g.title, g.budget, m.name, m.wish
+    row = db.execute("""SELECT g.title, g.budget, m.name, m.wish, m.exclusions
         FROM assignments a
         JOIN members m ON m.code = a.code AND m.id = a.recipient
         JOIN games g ON g.code = a.code
         WHERE a.code = ? AND a.giver = ?""", (code, giver)).fetchone()
     if row is None:
         raise GameError("Для тебя пока нет назначения в этой игре.")
-    title, budget, name, wishlist = row
+    title, budget, name, wishlist, exclusions = row
     message = f"Тайный Санта · {title}\nТвой получатель — {name}\nБюджет — {budget} ₽"
     if wishlist:
         message += f"\nПожелание — {wishlist}"
+    if exclusions:
+        message += f"\nЧто не дарить — {exclusions}"
     return message
 
 
@@ -164,7 +194,234 @@ def display_name(person):
     return (name or f"Участник {person['id']}")[:150]
 
 
+def profile_name(db, person):
+    row = db.execute("SELECT name FROM profiles WHERE id = ?", (person,)).fetchone()
+    return row[0] if row else None
+
+
+def save_name(db, person, name):
+    with transaction(db):
+        db.execute("""INSERT INTO profiles (id, name) VALUES (?, ?)
+            ON CONFLICT(id) DO UPDATE SET name = excluded.name""", (person, name))
+        db.execute("""UPDATE members SET name = ? WHERE id = ? AND code IN
+            (SELECT code FROM games WHERE drawn = 0)""", (name, person))
+
+
+def set_dialog(db, person, step, code="", draft=""):
+    with db:
+        db.execute("""INSERT INTO dialogs (id, step, code, draft) VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET step = excluded.step,
+            code = excluded.code, draft = excluded.draft""", (person, step, code, draft))
+
+
+def home(db, bot, person, message="Выбирай, что хочешь сделать."):
+    set_dialog(db, person, "home")
+    bot.send(person, message, keyboard=MAIN_KEYS)
+
+
+def member_details(db, code, person):
+    row = db.execute("SELECT wish, exclusions FROM members WHERE code = ? AND id = ?",
+                     (code, person)).fetchone()
+    if row is None:
+        raise GameError("Этой игры нет в твоём списке. Вступи по ссылке или коду.")
+    return row
+
+
+def invite(username, code):
+    return f"Перешли друзьям эту ссылку:\nhttps://t.me/{username}?start={code}\nКод игры — {code}"
+
+
+def show_game(db, bot, person, code, note="", username=""):
+    wishlist, exclusions = member_details(db, code, person)
+    title, owner, budget, drawn = game(db, code)
+    count = db.execute("SELECT COUNT(*) FROM members WHERE code = ?", (code,)).fetchone()[0]
+    if drawn:
+        keys = [[GIFT]]
+        if person == owner:
+            keys.append([RESEND])
+        details = "Жеребьёвка прошла. Нажми «Кому дарю?», чтобы открыть свой результат."
+    else:
+        keys = [[WISH, EXCLUSIONS]]
+        if person == owner:
+            keys.append([INVITE, DRAW])
+        details = (f"Пожелание — {wishlist or 'пусто'}\n"
+                   f"Что не дарить — {exclusions or 'пусто'}")
+    text = f"{title}\nБюджет — {budget} ₽\nУчастников — {count}\n\n{details}"
+    if username:
+        text += "\n\n" + invite(username, code)
+    if note:
+        text = f"{note}\n\n{text}"
+    set_dialog(db, person, "game", code)
+    bot.send(person, text, keyboard=keys + [[GAMES, MENU]])
+
+
+def enter_game(db, bot, person, code, name):
+    if not re.fullmatch(CODE_PATTERN, code):
+        raise GameError("Пришли 8-значный код из приглашения.")
+    if not db.execute("SELECT 1 FROM members WHERE code = ? AND id = ?", (code, person)).fetchone():
+        join(db, code, person, name)
+    show_game(db, bot, person, code, "Ты в игре!")
+
+
+def list_games(db, bot, person):
+    games = db.execute("""SELECT g.title, g.code FROM games g JOIN members m ON m.code = g.code
+        WHERE m.id = ? ORDER BY g.drawn, g.rowid DESC""", (person,)).fetchall()
+    if not games:
+        home(db, bot, person, "У тебя пока нет игр. Можешь создать свою или вступить по коду.")
+        return
+    set_dialog(db, person, "pick")
+    keys = [[f"{title[:45]} · {code}"] for title, code in games]
+    bot.send(person, "Какую игру открыть?", keyboard=keys + [[MENU]])
+
+
+def name_prompt(db, bot, person, code="", *, editing=False):
+    set_dialog(db, person, "name", code)
+    keyboard = [[MENU]] if editing else [["Использовать имя из Telegram"]]
+    bot.send(person, "Как тебя подписать? Напиши имя, которое увидит твой Санта.",
+             keyboard=keyboard)
+
+
+def game_action(db, bot, person, code, text, username):
+    wishlist, exclusions = member_details(db, code, person)
+    _, owner, _, drawn = game(db, code)
+    if text in {WISH, EXCLUSIONS} and not drawn:
+        is_exclusion = text == EXCLUSIONS
+        set_dialog(db, person, "exclusions" if is_exclusion else "wish", code)
+        prompt = ("Что тебе точно не дарить? Например, «орехи, у меня аллергия»."
+                  if is_exclusion else "Что тебе хотелось бы получить? Можно прислать и ссылку.")
+        value = exclusions if is_exclusion else wishlist
+        keyboard = [[CLEAR, BACK]] if value else [[BACK]]
+        bot.send(person, prompt, keyboard=keyboard)
+    elif text == GIFT and drawn:
+        bot.send(person, gift(db, code, person))
+        with db:
+            db.execute("UPDATE assignments SET delivered = 1 WHERE code = ? AND giver = ?",
+                       (code, person))
+    elif text == INVITE and person == owner and not drawn:
+        bot.send(person, invite(username, code))
+    elif text == DRAW and person == owner and not drawn:
+        set_dialog(db, person, "confirm", code)
+        bot.send(person, "Все уже вступили? После жеребьёвки состав игры и пожелания закроются.",
+                 keyboard=[[CONFIRM, BACK]])
+    elif text == RESEND and person == owner and drawn:
+        pending = deliver_pending(db, code, bot.send)
+        show_game(db, bot, person, code, f"Осталось доставить сообщений: {pending}.")
+    else:
+        show_game(db, bot, person, code)
+
+
+def handle_buttons(db, bot, update, username, person, text):
+    person_id = person["id"]
+    row = db.execute("SELECT step, code, draft FROM dialogs WHERE id = ?", (person_id,)).fetchone()
+    step, code, draft = row or ("home", "", "")
+    name = profile_name(db, person_id)
+    action, _, argument = text.partition(" ")
+    if action.split("@", 1)[0].lower() == "/start":
+        target = argument.strip().upper() or (code if step == "name" else "")
+        if target and not re.fullmatch(CODE_PATTERN, target):
+            raise GameError("Ссылка выглядит неполной. Попроси организатора прислать её ещё раз.")
+        if not name:
+            name_prompt(db, bot, person_id, target)
+        elif target:
+            enter_game(db, bot, person_id, target, name)
+        else:
+            home(db, bot, person_id)
+        return
+
+    if step == "name" and (not name or text != MENU):
+        chosen = person.get("first_name", "").strip() if text == "Использовать имя из Telegram" else text
+        if not 1 <= len(chosen) <= 80 or "\n" in chosen or "\r" in chosen:
+            raise GameError("Напиши имя одной строкой, до 80 символов.")
+        save_name(db, person_id, chosen)
+        if code:
+            try:
+                enter_game(db, bot, person_id, code, chosen)
+            except GameError as exc:
+                home(db, bot, person_id, f"Имя записал. {exc}")
+        else:
+            home(db, bot, person_id, f"Привет, {chosen}! Создай игру или вступи в чужую.")
+        return
+
+    if not name:
+        name_prompt(db, bot, person_id)
+    elif text == MENU:
+        home(db, bot, person_id)
+    elif text == BACK:
+        if code:
+            show_game(db, bot, person_id, code)
+        else:
+            home(db, bot, person_id)
+    elif step == "title":
+        if not 1 <= len(text) <= 80 or "\n" in text or "\r" in text:
+            raise GameError("Напиши название одной строкой, до 80 символов.")
+        set_dialog(db, person_id, "budget", draft=text)
+        bot.send(person_id, "Какой бюджет в рублях? Пришли число, например 1500.",
+                 keyboard=[[BACK]])
+    elif step == "budget":
+        amount = text.replace(" ", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,6}", amount):
+            raise GameError("Пришли целое положительное число от 1 до 9 999 999.")
+        code = new_game(db, person_id, name, draft, int(amount), update.get("update_id"))
+        show_game(db, bot, person_id, code, "Игра создана!", username)
+    elif step == "join":
+        enter_game(db, bot, person_id, text.upper(), name)
+    elif step in {"wish", "exclusions"}:
+        if len(text) > 500:
+            raise GameError("Сократи текст до 500 символов.")
+        wish(db, code, person_id, "" if text == CLEAR else text, exclusions=step == "exclusions")
+        show_game(db, bot, person_id, code, "Сохранил.")
+    elif step == "confirm":
+        if text != CONFIRM:
+            raise GameError("Для жеребьёвки нажми «Да, провести». Чтобы вернуться, нажми «Назад».")
+        try:
+            draw(db, code, person_id)
+        except GameError as exc:
+            show_game(db, bot, person_id, code, str(exc))
+            return
+        pending = deliver_pending(db, code, bot.send)
+        note = (f"Жеребьёвка прошла. Осталось доставить сообщений: {pending}."
+                if pending else "Жеребьёвка прошла. Отправил результаты в личку.")
+        show_game(db, bot, person_id, code, note)
+    elif text == GAMES:
+        list_games(db, bot, person_id)
+    elif step == "pick":
+        selected = text.rsplit(" · ", 1)[-1]
+        if not re.fullmatch(CODE_PATTERN, selected):
+            raise GameError("Нажми на игру в списке.")
+        show_game(db, bot, person_id, selected)
+    elif step == "game":
+        game_action(db, bot, person_id, code, text, username)
+    elif text == CREATE:
+        set_dialog(db, person_id, "title")
+        bot.send(person_id, "Как назовём игру? Например, «Новый год с друзьями».",
+                 keyboard=[[BACK]])
+    elif text == JOIN:
+        set_dialog(db, person_id, "join")
+        bot.send(person_id, "Пришли код игры. Он есть в приглашении.", keyboard=[[BACK]])
+    elif text == NAME:
+        name_prompt(db, bot, person_id, editing=True)
+    else:
+        home(db, bot, person_id)
+
+
 def handle(db, bot, update, username):
+    message = update.get("message", {})
+    if message.get("chat", {}).get("type") != "private":
+        return
+    text = message.get("text", "").strip()
+    if not text:
+        return
+    person = message["from"]
+    if text.startswith("/") and text.split()[0].split("@", 1)[0].lower() != "/start":
+        handle_command(db, bot, update, username)
+        return
+    try:
+        handle_buttons(db, bot, update, username, person, text)
+    except GameError as exc:
+        bot.send(person["id"], str(exc))
+
+
+def handle_command(db, bot, update, username):
     message = update.get("message", {})
     if message.get("chat", {}).get("type") != "private":
         return
@@ -173,15 +430,10 @@ def handle(db, bot, update, username):
         return
     person = message["from"]
     person_id = person["id"]
-    name = display_name(person)
+    name = profile_name(db, person_id) or display_name(person)
     command, *args = text.split(maxsplit=1)
     command = command.split("@", 1)[0].lower()
     raw = args[0].strip() if args else ""
-    if command == "/start":
-        if not raw:
-            bot.send(person_id, HELP)
-            return
-        command = "/join"
     if command == "/help":
         bot.send(person_id, HELP)
         return
