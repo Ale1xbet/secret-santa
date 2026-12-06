@@ -1,0 +1,12 @@
+services:
+  santa:
+    build: .
+    init: true
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}"
+    volumes:
+      - santa-data:/data
+
+volumes:
+  santa-data:
