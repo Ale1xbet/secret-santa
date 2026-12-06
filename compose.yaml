@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     environment:
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}"
+      SANTA_ADMIN_ID: "${SANTA_ADMIN_ID:?Set SANTA_ADMIN_ID in .env}"
     volumes:
       - santa-data:/data
 

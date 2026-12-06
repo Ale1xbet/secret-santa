@@ -9,6 +9,14 @@ class TelegramError(Exception):
     pass
 
 
+def reply_markup(keyboard):
+    if keyboard is None:
+        return {}
+    if not keyboard:
+        return {"reply_markup": {"remove_keyboard": True}}
+    return {"reply_markup": {"keyboard": keyboard, "resize_keyboard": True}}
+
+
 class Telegram:
     def __init__(self, token):
         if not token or ":" not in token or any(char.isspace() for char in token):
@@ -37,12 +45,12 @@ class Telegram:
         return result["result"]
 
     def send(self, chat_id, text, *, keyboard=None):
-        markup = {"reply_markup": {"keyboard": keyboard, "resize_keyboard": True}} if keyboard else {}
         self.call("sendMessage", chat_id=chat_id, text=text,
-                  link_preview_options={"is_disabled": True}, **markup)
+                  link_preview_options={"is_disabled": True}, **reply_markup(keyboard))
 
-    def send_photo(self, chat_id, file_id, caption):
-        self.call("sendPhoto", chat_id=chat_id, photo=file_id, caption=caption)
+    def send_photo(self, chat_id, file_id, caption, *, keyboard=None):
+        self.call("sendPhoto", chat_id=chat_id, photo=file_id, caption=caption,
+                  **reply_markup(keyboard))
 
     def updates(self, offset):
         payload = {"timeout": 25, "allowed_updates": ["message"]}
