@@ -41,6 +41,9 @@ class Telegram:
         self.call("sendMessage", chat_id=chat_id, text=text,
                   link_preview_options={"is_disabled": True}, **markup)
 
+    def send_photo(self, chat_id, file_id, caption):
+        self.call("sendPhoto", chat_id=chat_id, photo=file_id, caption=caption)
+
     def updates(self, offset):
         payload = {"timeout": 25, "allowed_updates": ["message"]}
         if offset is not None:
