@@ -50,6 +50,7 @@ ADMIN_ID = None
 CREATE = "Создать игру"
 GAMES = "Мои игры"
 EDIT = "Редактировать анкету"
+MANAGE = "Управление игрой"
 NAME = "Имя"
 DONE = "Готово"
 WISH = "Пожелание"
@@ -324,20 +325,15 @@ def send_card(bot, person, text, photo, keyboard):
 
 
 def game_keys(db, code, person):
-    _, owner, _, drawn, deadline = game(db, code)
-    manages = person == ADMIN_ID == owner
+    _, owner, _, drawn, _ = game(db, code)
     if drawn:
         marked = db.execute("SELECT gifted FROM assignments WHERE code = ? AND giver = ?",
                             (code, person)).fetchone()
         keys = [[GIFTED]] if marked and not marked[0] else []
-        if manages:
-            keys.append([PROGRESS, RESEND])
     else:
         keys = [[EDIT]]
-        if manages:
-            keys.append([INVITE, DRAW])
-    if manages and not deadline:
-        keys.append([DEADLINE])
+    if person == ADMIN_ID == owner:
+        keys.append([MANAGE])
     if person == ADMIN_ID:
         keys.append([MENU])
     elif len(joined_games(db, person)) > 1:
@@ -358,16 +354,13 @@ def show_game(db, bot, person, code, note="", *, reveal=True):
     if drawn and reveal:
         send_gift(db, bot, code, person)
         return
+    if person == ADMIN_ID == owner:
+        text = f"Тайный Санта · {title}" if not note else f"{note}\n\nТайный Санта · {title}"
+        set_dialog(db, person, "game", code)
+        bot.send(person, text, keyboard=game_keys(db, code, person))
+        return
     text = game_heading(title, budget, deadline)
     photo = ""
-    if person == ADMIN_ID == owner:
-        if drawn:
-            total, done = db.execute("SELECT COUNT(*), SUM(gifted) FROM assignments WHERE code = ?",
-                                     (code,)).fetchone()
-            text += f"\nПодарили — {done} из {total}. Осталось — {total - done}."
-        else:
-            count = db.execute("SELECT COUNT(*) FROM members WHERE code = ?", (code,)).fetchone()[0]
-            text += f"\nУчастников — {count}"
     if not drawn:
         card, photo = own_card(db, code, person)
         text += f"\n\nТвоя анкета\n{card}"
@@ -375,6 +368,28 @@ def show_game(db, bot, person, code, note="", *, reveal=True):
         text = f"{note}\n\n{text}"
     set_dialog(db, person, "game", code)
     send_card(bot, person, text, photo, game_keys(db, code, person))
+
+
+def show_management(db, bot, person, code, note=""):
+    title, owner, budget, drawn, deadline = game(db, code)
+    if person != ADMIN_ID or person != owner:
+        raise GameError("Управление доступно только организатору.")
+    text = game_heading(title, budget, deadline)
+    if drawn:
+        total, done = db.execute("SELECT COUNT(*), SUM(gifted) FROM assignments WHERE code = ?",
+                                 (code,)).fetchone()
+        text += f"\nПодарили — {done} из {total}. Осталось — {total - done}."
+        keys = [[PROGRESS, RESEND]]
+    else:
+        count = db.execute("SELECT COUNT(*) FROM members WHERE code = ?", (code,)).fetchone()[0]
+        text += f"\nУчастников — {count}"
+        keys = [[INVITE, DRAW]]
+    if not deadline:
+        keys.append([DEADLINE])
+    if note:
+        text = f"{note}\n\n{text}"
+    set_dialog(db, person, "manage", code)
+    bot.send(person, text, keyboard=keys + [[BACK]])
 
 
 def show_editor(db, bot, person, code, note=""):
@@ -434,31 +449,40 @@ def validate_name(text):
     return text
 
 
-def game_action(db, bot, person, code, text, username):
+def game_action(db, bot, person, code, text):
     member_details(db, code, person)
-    _, owner, _, drawn, deadline = game(db, code)
-    manages = person == ADMIN_ID == owner
+    _, owner, _, drawn, _ = game(db, code)
     if text == EDIT and not drawn:
         show_editor(db, bot, person, code)
     elif text == GIFTED and drawn:
         mark_gifted(db, code, person)
         show_game(db, bot, person, code, "Отметил, что ты подарил.", reveal=False)
-    elif text == DEADLINE and manages and not deadline:
+    elif text == MANAGE and person == ADMIN_ID == owner:
+        show_management(db, bot, person, code)
+    else:
+        show_game(db, bot, person, code, reveal=False)
+
+
+def management_action(db, bot, person, code, text, username):
+    _, owner, _, drawn, deadline = game(db, code)
+    if person != ADMIN_ID or person != owner:
+        raise GameError("Управление доступно только организатору.")
+    if text == BACK:
+        show_game(db, bot, person, code, reveal=False)
+    elif text == DEADLINE and not deadline:
         set_dialog(db, person, "set_deadline", code)
         bot.send(person, DEADLINE_PROMPT, keyboard=[[BACK]])
-    elif text == INVITE and manages and not drawn:
+    elif text == INVITE and not drawn:
         bot.send(person, invite(username, code))
-    elif text == DRAW and manages and not drawn:
+    elif text == DRAW and not drawn:
         set_dialog(db, person, "confirm", code)
         bot.send(person, "Все уже вступили? После жеребьёвки анкеты закроются.",
                  keyboard=[[CONFIRM, BACK]])
-    elif text == RESEND and manages and drawn:
+    elif text == RESEND and drawn:
         pending = deliver_pending(db, code, bot)
-        show_game(db, bot, person, code, f"Осталось доставить сообщений: {pending}.", reveal=False)
-    elif text == PROGRESS and manages and drawn:
-        show_game(db, bot, person, code, reveal=False)
+        show_management(db, bot, person, code, f"Осталось доставить сообщений: {pending}.")
     else:
-        show_game(db, bot, person, code, reveal=False)
+        show_management(db, bot, person, code)
 
 
 def edit_field(db, bot, person, code, text):
@@ -571,24 +595,26 @@ def handle(db, bot, update, username):
                 save_field(db, bot, person, step, code, text)
         elif step in {"confirm", "set_deadline"} and person == ADMIN_ID == owner:
             if text == BACK:
-                show_game(db, bot, person, code)
+                show_management(db, bot, person, code)
             elif step == "set_deadline":
                 set_deadline(db, code, person, parse_deadline(text))
-                show_game(db, bot, person, code, "Дедлайн установлен.", reveal=False)
+                show_management(db, bot, person, code, "Дедлайн установлен.")
             elif text == CONFIRM:
                 try:
                     draw(db, code, person)
                 except GameError as exc:
-                    show_game(db, bot, person, code, str(exc))
+                    show_management(db, bot, person, code, str(exc))
                 else:
                     pending = deliver_pending(db, code, bot)
                     note = (f"Жеребьёвка прошла. Осталось доставить сообщений: {pending}."
                             if pending else "Жеребьёвка прошла. Отправил результаты в личку.")
-                    show_game(db, bot, person, code, note, reveal=False)
+                    show_management(db, bot, person, code, note)
             else:
                 raise GameError("Нажми «Да, провести» или «Назад».")
+        elif step == "manage" and person == ADMIN_ID == owner:
+            management_action(db, bot, person, code, text, username)
         else:
-            game_action(db, bot, person, code, text, username)
+            game_action(db, bot, person, code, text)
     except GameError as exc:
         bot.send(person, str(exc))
 
@@ -635,7 +661,8 @@ def create_step(db, bot, person, step, text, draft, request_id, username):
         deadline = parse_deadline(text)
         code = new_game(db, person, profile_name(db, person), title, int(amount), request_id,
                         deadline=deadline)
-        show_game(db, bot, person, code, "Игра создана!\n" + invite(username, code))
+        bot.send(person, invite(username, code))
+        show_game(db, bot, person, code, "Игра создана!")
     elif not profile_name(db, person):
         name_prompt(db, bot, person)
     else:

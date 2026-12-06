@@ -53,7 +53,8 @@ class KeyboardFlowTests(unittest.TestCase):
     def test_create_join_wishes_and_draw(self):
         code = self.create_game()
         self.assertEqual(len(code), 32)
-        self.assertIn(f"https://t.me/test_santa_bot?start={code}", self.bot.messages[-1][1])
+        self.assertIn(f"https://t.me/test_santa_bot?start={code}", self.bot.messages[-2][1])
+        self.send(1, santa.MANAGE)
         self.assertIn([santa.INVITE, santa.DRAW], self.bot.messages[-1][2])
         self.send(1, santa.DRAW)
         self.send(1, santa.CONFIRM)
@@ -91,7 +92,11 @@ class KeyboardFlowTests(unittest.TestCase):
 
     def test_change_name_clear_exclusion_and_ignore_groups(self):
         code = self.create_game()
+        self.assertEqual(self.bot.messages[-1][2], [[santa.EDIT], [santa.MANAGE], [santa.MENU]])
         self.send(1, santa.EDIT)
+        self.assertIn("Имя — Саша", self.bot.messages[-1][1])
+        self.assertNotIn("Бюджет", self.bot.messages[-1][1])
+        self.assertNotIn("Участников", self.bot.messages[-1][1])
         self.send(1, santa.EXCLUSIONS)
         self.send(1, "Носки")
         self.send(1, santa.EXCLUSIONS)
@@ -100,6 +105,12 @@ class KeyboardFlowTests(unittest.TestCase):
             self.send(1, text)
         self.assertEqual(santa.member_details(self.db, code, 1), ("", "", ""))
         self.assertEqual(self.db.execute("SELECT name FROM members").fetchone(), ("Александр",))
+        self.send(1, santa.DONE)
+        self.send(1, santa.MANAGE)
+        self.assertIn("Участников — 1", self.bot.messages[-1][1])
+        self.assertNotIn("Александр", self.bot.messages[-1][1])
+        self.send(1, santa.BACK)
+        self.assertIn([santa.EDIT], self.bot.messages[-1][2])
         self.send(3, f"/start {code}", chat_type="group")
         self.assertIsNone(santa.profile_name(self.db, 3))
 
@@ -144,6 +155,7 @@ class KeyboardFlowTests(unittest.TestCase):
         self.assertEqual({entry[0] for entry in self.bot.photos}, {2})
         self.bot.photos.clear()
         self.send(2, santa.WISH)  # Keep a photo editor open over the draw.
+        self.send(1, santa.MANAGE)
         self.send(1, santa.DRAW)
         with patch.object(self.bot, "send_photo", side_effect=TelegramError("offline")):
             self.send(1, santa.CONFIRM)
@@ -174,6 +186,7 @@ class KeyboardFlowTests(unittest.TestCase):
 
     def test_deadline_is_visible_and_organizer_sees_remaining_count(self):
         code = self.create_game()
+        self.send(1, santa.MANAGE)
         self.assertIn("Подарить до 28.12.2099", self.bot.messages[-1][1])
         for person, name in [(2, "Маша"), (3, "Паша")]:
             self.send(person, f"/start {code}")
@@ -187,7 +200,10 @@ class KeyboardFlowTests(unittest.TestCase):
         self.assertIn("Отметил, что ты подарил", self.bot.messages[-1][1])
         self.assertEqual(self.bot.messages[-1][2], [])
         self.assertNotIn("Осталось", self.bot.messages[-1][1])
+        self.send(1, santa.BACK)
         self.send(1, santa.GIFTED)
+        self.assertNotIn("Осталось", self.bot.messages[-1][1])
+        self.send(1, santa.MANAGE)
         self.send(1, santa.PROGRESS)
         self.assertIn("Подарили — 2 из 3. Осталось — 1", self.bot.messages[-1][1])
 
@@ -221,6 +237,7 @@ class KeyboardFlowTests(unittest.TestCase):
         with self.assertRaises(santa.GameError):
             santa.set_deadline(self.db, code, 2, "2099-12-28")
         self.send(1, f"/start {code}")
+        self.send(1, santa.MANAGE)
         self.send(1, santa.DEADLINE)
         self.send(1, "31.11.2099")
         self.assertIsNone(santa.game(self.db, code)[4])
@@ -241,6 +258,7 @@ class KeyboardFlowTests(unittest.TestCase):
         self.send(90, f"/start {code}")
         self.send(90, "Гость")
         self.send(90, santa.CREATE)
+        self.send(90, santa.MANAGE)
         self.send(90, santa.DRAW)
         self.assertEqual(self.bot.messages[-1][2], [[santa.EDIT]])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM games").fetchone(), (1,))
