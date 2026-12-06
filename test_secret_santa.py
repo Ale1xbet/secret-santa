@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -40,7 +41,7 @@ class KeyboardFlowTests(unittest.TestCase):
         }, "test_santa_bot")
 
     def create_game(self):
-        for text in ("/start", "Саша", santa.CREATE, "Новый год", "1 500"):
+        for text in ("/start", "Саша", santa.CREATE, "Новый год", "1 500", "28.12.2099"):
             self.send(1, text)
         return self.db.execute("SELECT code FROM games").fetchone()[0]
 
@@ -158,22 +159,84 @@ class KeyboardFlowTests(unittest.TestCase):
         self.assertIn("🎁" * 500, self.bot.messages[-1][1])
         self.assertEqual(self.bot.photos, [(giver, "photo", "Фото из пожелания")])
 
+    def test_deadline_is_visible_and_organizer_sees_remaining_count(self):
+        code = self.create_game()
+        self.assertIn("Подарить до 28.12.2099", self.bot.messages[-1][1])
+        for person, name in [(2, "Маша"), (3, "Паша")]:
+            self.send(person, f"/start {code}")
+            self.send(person, name)
+        self.send(2, santa.GIFTED)
+        self.send(1, santa.DRAW)
+        self.send(1, santa.CONFIRM)
+        self.assertIn("Осталось — 3", self.bot.messages[-1][1])
+        self.send(2, santa.GIFTED)
+        self.send(2, santa.GIFTED)
+        self.assertIn("Твой подарок отмечен", self.bot.messages[-1][1])
+        self.assertNotIn("Осталось", self.bot.messages[-1][1])
+        self.send(1, santa.GIFTED)
+        self.send(1, santa.PROGRESS)
+        self.assertIn("Подарили — 2 из 3. Осталось — 1", self.bot.messages[-1][1])
+
+    def test_reminders_fire_only_on_schedule_and_skip_gifted_players(self):
+        code = santa.new_game(self.db, 1, "Саша", "Новый год", 1500, deadline="2099-12-28")
+        for person in (2, 3):
+            santa.join(self.db, code, person, f"Участник {person}")
+        day = datetime(2099, 12, 28, 7, tzinfo=timezone.utc)
+        santa.send_due_reminders(self.db, self.bot, day - timedelta(days=7))
+        self.assertFalse(self.bot.messages)
+        santa.draw(self.db, code, 1)
+        santa.mark_gifted(self.db, code, 3)
+        for days_left in range(8, -2, -1):
+            check_time = day - timedelta(days=days_left)
+            before = len(self.bot.messages)
+            santa.send_due_reminders(self.db, self.bot, check_time - timedelta(minutes=1))
+            self.assertEqual(len(self.bot.messages), before)
+            santa.send_due_reminders(self.db, self.bot, check_time)
+            expected = 0 if days_left not in santa.REMINDER_DAYS else (2 if days_left == 7 else 1)
+            self.assertEqual(len(self.bot.messages) - before, expected)
+            santa.send_due_reminders(self.db, self.bot, check_time)
+            self.assertEqual(len(self.bot.messages) - before, expected)
+            if days_left == 7:
+                santa.mark_gifted(self.db, code, 2)
+        self.assertCountEqual([person for person, _, _ in self.bot.messages], [1, 2, 1, 1, 1, 1, 1])
+        self.assertIn("последний день", self.bot.messages[-1][1])
+
+    def test_only_organizer_can_set_deadline_for_an_existing_game(self):
+        code = santa.new_game(self.db, 1, "Саша", "Старая игра", 1500)
+        santa.join(self.db, code, 2, "Маша")
+        with self.assertRaises(santa.GameError):
+            santa.set_deadline(self.db, code, 2, "2099-12-28")
+        santa.save_name(self.db, 1, "Саша")
+        self.send(1, f"/start {code}")
+        self.send(1, santa.DEADLINE)
+        self.send(1, "31.11.2099")
+        self.assertIsNone(santa.game(self.db, code)[4])
+        self.send(1, "28.12.2099")
+        self.assertEqual(santa.game(self.db, code)[4], "2099-12-28")
+        with self.assertRaises(santa.GameError):
+            santa.set_deadline(self.db, code, 1, "2099-12-29")
+
 
 class CompatibilityTests(unittest.TestCase):
     def test_old_database_keeps_assignments_and_wishes(self):
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript(santa.SCHEMA)
-            code = santa.new_game(db, 1, "Саша", "Новый год", 1500)
-            santa.join(db, code, 2, "Маша")
-            santa.join(db, code, 3, "Паша")
+            code = "1234ABCD"
             with db:
-                db.execute("UPDATE members SET wish = 'Книга' WHERE id = 2")
-            santa.draw(db, code, 1)
+                db.execute("""INSERT INTO games (code, title, owner, budget, drawn)
+                    VALUES (?, 'Новый год', 1, 1500, 1)""", (code,))
+                db.executemany("INSERT INTO members (code, id, name, wish) VALUES (?, ?, ?, ?)",
+                               [(code, 1, "Саша", ""), (code, 2, "Маша", "Книга"),
+                                (code, 3, "Паша", "")])
+                db.executemany("INSERT INTO assignments (code, giver, recipient) VALUES (?, ?, ?)",
+                               [(code, 1, 2), (code, 2, 3), (code, 3, 1)])
             santa.initialize(db)
             santa.initialize(db)
-            giver = db.execute("SELECT giver FROM assignments WHERE recipient = 2").fetchone()[0]
-            self.assertIn("Пожелание — Книга", santa.gift(db, code, giver)[0])
+            self.assertIn("Пожелание — Книга", santa.gift(db, code, 1)[0])
             self.assertEqual(santa.member_details(db, code, 2), ("Книга", "", ""))
+            self.assertIsNone(santa.game(db, code)[4])
+            santa.mark_gifted(db, code, 1)
+            self.assertEqual(db.execute("SELECT SUM(gifted) FROM assignments").fetchone()[0], 1)
 
     def test_reply_keyboard_sent_as_button_rows(self):
         telegram = Telegram("123:test")

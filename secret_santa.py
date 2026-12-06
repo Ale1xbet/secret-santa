@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager, closing
+from datetime import date, datetime, timedelta, timezone
 import logging
 import os
 from pathlib import Path
@@ -38,6 +39,11 @@ CREATE TABLE IF NOT EXISTS dialogs (
     id INTEGER PRIMARY KEY, step TEXT NOT NULL,
     code TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS reminders (
+    code TEXT NOT NULL, giver INTEGER NOT NULL, days_left INTEGER NOT NULL,
+    PRIMARY KEY (code, giver, days_left),
+    FOREIGN KEY (code, giver) REFERENCES assignments(code, giver)
+);
 """
 HELP = """Тайный Санта
 /new Название | бюджет — создать игру и вступить
@@ -63,8 +69,15 @@ MENU = "Главное меню"
 BACK = "Назад"
 CLEAR = "Очистить"
 REMOVE_PHOTO = "Убрать фото"
+DEADLINE = "Установить дедлайн"
+GIFTED = "Я подарил"
+PROGRESS = "Сколько осталось?"
 MAIN_KEYS = [[CREATE, JOIN], [GAMES, NAME]]
 CODE_PATTERN = r"[0-9A-F]{8}"
+MOSCOW = timezone(timedelta(hours=3), "МСК")
+REMINDER_HOUR = 10
+REMINDER_DAYS = (7, 5, 3, 2, 1, 0)
+DEADLINE_PROMPT = "До какого дня нужно подарить подарок? Напиши дату, например 28.12.2026."
 
 
 class GameError(Exception):
@@ -86,15 +99,20 @@ def initialize(db):
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
     with transaction(db):
-        columns = {column[1] for column in db.execute("PRAGMA table_info(members)")}
-        if "exclusions" not in columns:
-            db.execute("ALTER TABLE members ADD COLUMN exclusions TEXT NOT NULL DEFAULT ''")
-        if "wish_photo" not in columns:
-            db.execute("ALTER TABLE members ADD COLUMN wish_photo TEXT NOT NULL DEFAULT ''")
+        for table, column, definition in (
+            ("members", "exclusions", "TEXT NOT NULL DEFAULT ''"),
+            ("members", "wish_photo", "TEXT NOT NULL DEFAULT ''"),
+            ("games", "deadline", "TEXT"),
+            ("assignments", "gifted", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            columns = {info[1] for info in db.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def game(db, code):
-    row = db.execute("SELECT title, owner, budget, drawn FROM games WHERE code = ?", (code,)).fetchone()
+    row = db.execute("SELECT title, owner, budget, drawn, deadline FROM games WHERE code = ?",
+                     (code,)).fetchone()
     if row is None:
         raise GameError("Игра с таким кодом не найдена.")
     return row
@@ -105,7 +123,7 @@ def add_member(db, code, person, name):
                (code, person, name))
 
 
-def new_game(db, owner, name, title, budget, request_id=None):
+def new_game(db, owner, name, title, budget, request_id=None, *, deadline=None):
     with transaction(db):
         existing = db.execute("SELECT code FROM games WHERE request_id = ?", (request_id,)).fetchone()
         if existing:
@@ -113,15 +131,15 @@ def new_game(db, owner, name, title, budget, request_id=None):
         code = secrets.token_hex(4).upper()
         while db.execute("SELECT 1 FROM games WHERE code = ?", (code,)).fetchone():
             code = secrets.token_hex(4).upper()
-        db.execute("INSERT INTO games (code, title, owner, budget, request_id) VALUES (?, ?, ?, ?, ?)",
-                   (code, title, owner, budget, request_id))
+        db.execute("""INSERT INTO games (code, title, owner, budget, request_id, deadline)
+            VALUES (?, ?, ?, ?, ?, ?)""", (code, title, owner, budget, request_id, deadline))
         add_member(db, code, owner, name)
     return code
 
 
 def join(db, code, person, name):
     with transaction(db):
-        _, _, _, drawn = game(db, code)
+        _, _, _, drawn, _ = game(db, code)
         if drawn:
             raise GameError("Жеребьёвка уже состоялась.")
         add_member(db, code, person, name)
@@ -129,7 +147,7 @@ def join(db, code, person, name):
 
 def wish(db, code, person, text, *, exclusions=False, photo=None):
     with transaction(db):
-        _, _, _, drawn = game(db, code)
+        _, _, _, drawn, _ = game(db, code)
         if drawn:
             raise GameError("Пожелания закрыты после жеребьёвки.")
         if exclusions:
@@ -145,7 +163,7 @@ def wish(db, code, person, text, *, exclusions=False, photo=None):
 
 def draw(db, code, person):
     with transaction(db):
-        _, owner, _, drawn = game(db, code)
+        _, owner, _, drawn, _ = game(db, code)
         if person != owner:
             raise GameError("Команда доступна организатору.")
         if drawn:
@@ -160,16 +178,51 @@ def draw(db, code, person):
         db.execute("UPDATE games SET drawn = 1 WHERE code = ?", (code,))
 
 
+def parse_deadline(text):
+    try:
+        deadline = datetime.strptime(text, "%d.%m.%Y").date()
+    except ValueError:
+        raise GameError("Пришли дату в формате ДД.ММ.ГГГГ.") from None
+    if deadline < datetime.now(MOSCOW).date():
+        raise GameError("Выбери сегодняшнюю дату или позже.")
+    return deadline.isoformat()
+
+
+def deadline_label(value):
+    return date.fromisoformat(value).strftime("%d.%m.%Y")
+
+
+def set_deadline(db, code, person, deadline):
+    with transaction(db):
+        _, owner, _, _, current = game(db, code)
+        if person != owner:
+            raise GameError("Дедлайн задаёт организатор игры.")
+        if current:
+            raise GameError("Дедлайн уже установлен.")
+        db.execute("UPDATE games SET deadline = ? WHERE code = ?", (deadline, code))
+
+
+def mark_gifted(db, code, person):
+    with db:
+        updated = db.execute("UPDATE assignments SET gifted = 1 WHERE code = ? AND giver = ?",
+                             (code, person)).rowcount
+        if not updated:
+            raise GameError("Отметить подарок можно после жеребьёвки.")
+
+
 def gift(db, code, giver):
-    row = db.execute("""SELECT g.title, g.budget, m.name, m.wish, m.exclusions, m.wish_photo
+    row = db.execute("""SELECT g.title, g.budget, m.name, m.wish, m.exclusions,
+            m.wish_photo, g.deadline
         FROM assignments a
         JOIN members m ON m.code = a.code AND m.id = a.recipient
         JOIN games g ON g.code = a.code
         WHERE a.code = ? AND a.giver = ?""", (code, giver)).fetchone()
     if row is None:
         raise GameError("Для тебя пока нет назначения в этой игре.")
-    title, budget, name, wishlist, exclusions, photo = row
+    title, budget, name, wishlist, exclusions, photo, deadline = row
     message = f"Тайный Санта · {title}\nТвой получатель — {name}\nБюджет — {budget} ₽"
+    if deadline:
+        message += f"\nПодарить до {deadline_label(deadline)} включительно"
     if wishlist:
         message += f"\nПожелание — {wishlist}"
     if exclusions:
@@ -200,6 +253,39 @@ def deliver_pending(db, code, bot):
             LOG.warning("Some assignment deliveries failed (game %s)", code)
     return db.execute("SELECT COUNT(*) FROM assignments WHERE code = ? AND delivered = 0",
                       (code,)).fetchone()[0]
+
+
+def send_due_reminders(db, bot, now=None):
+    local_now = datetime.now(MOSCOW) if now is None else now.astimezone(MOSCOW)
+    if local_now.hour < REMINDER_HOUR:
+        return
+    today = local_now.date()
+    dates = {(today + timedelta(days=days)).isoformat(): days for days in REMINDER_DAYS}
+    placeholders = ", ".join("?" for _ in dates)
+    waiting = db.execute(f"""SELECT g.code, g.title, g.deadline, a.giver
+        FROM games g JOIN assignments a ON a.code = g.code
+        WHERE g.drawn = 1 AND a.gifted = 0 AND g.deadline IN ({placeholders})
+            AND NOT EXISTS (
+                SELECT 1 FROM reminders r WHERE r.code = a.code AND r.giver = a.giver
+                    AND r.days_left = CAST(julianday(g.deadline) - julianday(?) AS INTEGER)
+            )
+        """, (*dates, today.isoformat())).fetchall()
+    for code, title, deadline, giver in waiting:
+        days = dates[deadline]
+        if days == 0:
+            timing = f"Сегодня, {deadline_label(deadline)}, последний день для подарка."
+        else:
+            timing = f"До подарка осталось {days} дн. Дедлайн — {deadline_label(deadline)}."
+        message = (f"Тайный Санта · {title}\n{timing}\n\n"
+                   "Уже подарил? Открой «Мои игры», выбери эту игру и нажми «Я подарил».")
+        try:
+            bot.send(giver, message)
+        except TelegramError:
+            LOG.warning("Could not send gift reminder (game %s)", code)
+            continue
+        with db:
+            db.execute("INSERT INTO reminders (code, giver, days_left) VALUES (?, ?, ?)",
+                       (code, giver, days))
 
 
 def display_name(person):
@@ -249,13 +335,22 @@ def invite(username, code):
 
 def show_game(db, bot, person, code, note="", username=""):
     wishlist, exclusions, photo = member_details(db, code, person)
-    title, owner, budget, drawn = game(db, code)
+    title, owner, budget, drawn, deadline = game(db, code)
     count = db.execute("SELECT COUNT(*) FROM members WHERE code = ?", (code,)).fetchone()[0]
     if drawn:
         keys = [[GIFT]]
-        if person == owner:
-            keys.append([RESEND])
+        gifted = db.execute("SELECT gifted FROM assignments WHERE code = ? AND giver = ?",
+                            (code, person)).fetchone()[0]
         details = "Жеребьёвка прошла. Нажми «Кому дарю?», чтобы открыть свой результат."
+        if gifted:
+            details += "\nТвой подарок отмечен как вручённый."
+        else:
+            keys[0].append(GIFTED)
+        if person == owner:
+            keys.append([PROGRESS, RESEND])
+            total, done = db.execute("SELECT COUNT(*), SUM(gifted) FROM assignments WHERE code = ?",
+                                     (code,)).fetchone()
+            details += f"\nПодарили — {done} из {total}. Осталось — {total - done}."
     else:
         keys = [[WISH, EXCLUSIONS]]
         if person == owner:
@@ -265,7 +360,12 @@ def show_game(db, bot, person, code, note="", username=""):
             wish_status += "\nФото прикреплено"
         details = (f"Пожелание — {wish_status}\n"
                    f"Что не дарить — {exclusions or 'пусто'}")
-    text = f"{title}\nБюджет — {budget} ₽\nУчастников — {count}\n\n{details}"
+    if person == owner and not deadline:
+        keys.append([DEADLINE])
+    text = f"{title}\nБюджет — {budget} ₽\nУчастников — {count}"
+    if deadline:
+        text += f"\nПодарить до {deadline_label(deadline)} включительно"
+    text += f"\n\n{details}"
     if username:
         text += "\n\n" + invite(username, code)
     if note:
@@ -302,7 +402,7 @@ def name_prompt(db, bot, person, code="", *, editing=False):
 
 def game_action(db, bot, person, code, text, username):
     wishlist, exclusions, photo = member_details(db, code, person)
-    _, owner, _, drawn = game(db, code)
+    _, owner, _, drawn, deadline = game(db, code)
     if text in {WISH, EXCLUSIONS} and not drawn:
         is_exclusion = text == EXCLUSIONS
         set_dialog(db, person, "exclusions" if is_exclusion else "wish", code)
@@ -315,6 +415,12 @@ def game_action(db, bot, person, code, text, username):
         bot.send(person, prompt, keyboard=keyboard)
     elif text == GIFT and drawn:
         send_gift(db, bot, code, person)
+    elif text == GIFTED and drawn:
+        mark_gifted(db, code, person)
+        show_game(db, bot, person, code, "Отметил, что ты подарил.")
+    elif text == DEADLINE and person == owner and not deadline:
+        set_dialog(db, person, "set_deadline", code)
+        bot.send(person, DEADLINE_PROMPT, keyboard=[[BACK]])
     elif text == INVITE and person == owner and not drawn:
         bot.send(person, invite(username, code))
     elif text == DRAW and person == owner and not drawn:
@@ -367,6 +473,11 @@ def handle_buttons(db, bot, update, username, person, text):
     elif text == BACK:
         if code:
             show_game(db, bot, person_id, code)
+        elif step == "new_deadline":
+            _, title = draft.split("\n", 1)
+            set_dialog(db, person_id, "budget", draft=title)
+            bot.send(person_id, "Какой бюджет в рублях? Пришли число, например 1500.",
+                     keyboard=[[BACK]])
         else:
             home(db, bot, person_id)
     elif step == "title":
@@ -379,8 +490,17 @@ def handle_buttons(db, bot, update, username, person, text):
         amount = text.replace(" ", "")
         if not re.fullmatch(r"[1-9][0-9]{0,6}", amount):
             raise GameError("Пришли целое положительное число от 1 до 9 999 999.")
-        code = new_game(db, person_id, name, draft, int(amount), update.get("update_id"))
+        set_dialog(db, person_id, "new_deadline", draft=f"{amount}\n{draft}")
+        bot.send(person_id, DEADLINE_PROMPT, keyboard=[[BACK]])
+    elif step == "new_deadline":
+        amount, title = draft.split("\n", 1)
+        deadline = parse_deadline(text)
+        code = new_game(db, person_id, name, title, int(amount), update.get("update_id"),
+                        deadline=deadline)
         show_game(db, bot, person_id, code, "Игра создана!", username)
+    elif step == "set_deadline":
+        set_deadline(db, code, person_id, parse_deadline(text))
+        show_game(db, bot, person_id, code, "Дедлайн установлен.")
     elif step == "join":
         enter_game(db, bot, person_id, text.upper(), name)
     elif step in {"wish", "exclusions"}:
@@ -509,7 +629,7 @@ def handle_command(db, bot, update, username):
             send_gift(db, bot, code, person_id)
             return
         elif command == "/status":
-            title, _, budget, drawn = game(db, code)
+            title, _, budget, drawn, _ = game(db, code)
             count = db.execute("SELECT COUNT(*) FROM members WHERE code = ?", (code,)).fetchone()[0]
             state = "жеребьёвка состоялась" if drawn else "идёт набор"
             reply = f"{title}\nУчастников — {count}\nБюджет — {budget} ₽\nСостояние — {state}"
@@ -517,7 +637,7 @@ def handle_command(db, bot, update, username):
             if command == "/draw":
                 draw(db, code, person_id)
             else:
-                _, owner, _, drawn = game(db, code)
+                _, owner, _, drawn, _ = game(db, code)
                 if owner != person_id:
                     raise GameError("Команда доступна организатору.")
                 if not drawn:
@@ -554,6 +674,7 @@ def main():
                 except TelegramError:
                     LOG.warning("Polling interrupted; retrying in 45 seconds")
                     time.sleep(45)
+                send_due_reminders(db, bot)
     except (ValueError, TelegramError, sqlite3.Error) as exc:
         parser.exit(2, f"{type(exc).__name__}: {exc}\n")
     except KeyboardInterrupt:
