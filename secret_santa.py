@@ -392,7 +392,7 @@ def show_management(db, bot, person, code, note=""):
     bot.send(person, text, keyboard=keys + [[BACK]])
 
 
-def show_editor(db, bot, person, code, note=""):
+def show_editor(db, bot, person, code, note="", *, show_photo=True):
     if game(db, code)[3]:
         show_game(db, bot, person, code)
         return
@@ -401,7 +401,7 @@ def show_editor(db, bot, person, code, note=""):
     if note:
         text = f"{note}\n\n{text}"
     set_dialog(db, person, "edit", code)
-    send_card(bot, person, text, photo, [[NAME, WISH], [EXCLUSIONS, DONE]])
+    send_card(bot, person, text, photo if show_photo else "", [[NAME, WISH], [EXCLUSIONS, DONE]])
 
 
 def list_games(db, bot, person):
@@ -633,7 +633,7 @@ def save_field(db, bot, person, step, code, text):
             raise GameError("Сократи текст до 500 символов.")
         wish(db, code, person, "" if text == CLEAR else text,
              exclusions=step == "exclusions", photo="" if text == CLEAR else None)
-    show_editor(db, bot, person, code, "Сохранил.")
+    show_editor(db, bot, person, code, "Сохранил.", show_photo=step != "exclusions")
 
 
 def create_step(db, bot, person, step, text, draft, request_id, username):

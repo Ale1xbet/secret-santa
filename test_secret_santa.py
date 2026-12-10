@@ -131,6 +131,24 @@ class KeyboardFlowTests(unittest.TestCase):
                 finally:
                     self.db = original
 
+    def test_saving_exclusions_replies_without_resending_wish_photo(self):
+        code = self.create_game()
+        santa.wish(self.db, code, 1, "Книга", photo="photo")
+        self.send(1, santa.EDIT)
+        for value, expected in (("Носки", "Носки"), (santa.CLEAR, "")):
+            with self.subTest(value=value):
+                self.send(1, santa.EXCLUSIONS)
+                self.bot.messages.clear()
+                with patch.object(self.bot, "send_photo", side_effect=TelegramError("offline")) as send_photo:
+                    self.send(1, value)
+                send_photo.assert_not_called()
+                self.assertEqual(len(self.bot.messages), 1)
+                _, reply, keyboard = self.bot.messages[0]
+                self.assertIn(f"Что не дарить — {expected or '—'}", reply)
+                self.assertIn("Сохранил.", reply)
+                self.assertEqual(keyboard, [[santa.NAME, santa.WISH], [santa.EXCLUSIONS, santa.DONE]])
+                self.assertEqual(santa.member_details(self.db, code, 1), ("Книга", expected, "photo"))
+
     def test_photo_wish_is_editable_and_only_sent_to_the_giver(self):
         code = self.create_game()
         for person, name in [(2, "Маша"), (3, "Паша")]:
